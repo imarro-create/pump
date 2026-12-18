@@ -285,6 +285,8 @@ async function boot(){
   render();
   db = await window.claude?.use?.('db').catch(()=>null);
   user = await window.claude?.use?.('user').catch(()=>null);
+  window.claude?.use?.('sample').then(x=>{ SAMPLE=x||null; }).catch(()=>{});
+  window.claude?.use?.('dictation').then(x=>{ DICT=x||null; }).catch(()=>{});
   if(!db || !user){ S.err='No he podido conectar con tus datos. Revisa la conexión y vuelve a abrir Pump.'; S.ready=true; render(); return; }
   S.me = await user.id();
   if(!S.me){ S.err='Entra con tu nombre y PIN para guardar tus entrenos.'; S.ready=true; render(); return; }
@@ -299,12 +301,13 @@ async function boot(){
   db.collection('workouts').orderBy('start','desc').limit(1000).onSnapshot(snap=>{
     clearTimeout(t); S.ready=true; if(S.err.startsWith('Tardando')) S.err='';
     S.workouts = snap.docs.map(d=>({id:d.id, ...d.data()}));
+    if(!S.wizChecked && S.routinesReady){ S.wizChecked=true; if(shouldWiz()) openWiz(true); }
     const mine = S.workouts.find(w=>w.uid===S.me && !w.end);
     if(mine && !pending){ if(!S.cur || S.cur.id===mine.id) S.cur = JSON.parse(JSON.stringify(mine)); }
     if(!mine && S.cur && !pending && !S.cur._local) S.cur=null;
     softRender();
   }, e=>{ S.err='No se pudieron leer los entrenos.'; S.ready=true; render(); });
-  db.collection('routines').where('uid','==',S.me).onSnapshot(snap=>{ S.routines=snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.order||0)-(b.order||0)); softRender(); },()=>{});
+  db.collection('routines').where('uid','==',S.me).onSnapshot(snap=>{ S.routines=snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.order||0)-(b.order||0)); S.routinesReady=true; if(!S.wizChecked && S.ready){ S.wizChecked=true; if(shouldWiz()) openWiz(true); } softRender(); },()=>{});
   db.collection('customex').onSnapshot(snap=>{ S.custom=snap.docs.map(d=>({...d.data(), id:d.id, custom:1})); S.ex=[...S.base, ...S.custom]; S.exById={}; S.ex.forEach(e=>S.exById[e.id]=e); softRender(); },()=>{});
   db.doc('notes/'+S.me).onSnapshot(d=>{ S.notes = d.exists ? {...(d.data().m||{})} : {}; softRender(); },()=>{});
   db.doc('favs/'+S.me).onSnapshot(s=>{ S.favs = s.exists ? [...(s.data().ids||[])] : []; softRender(); },()=>{});
@@ -408,7 +411,16 @@ function parseAsk(text){
   for(const {e,ns} of cands){ const hit=ns.find(n=>words.includes(' '+n+' ')); if(hit) named.push({e, len:hit.length}); }
   named.sort((a,b)=>b.len-a.len); const pick=[]; for(const n of named){ if(pick.length>=4) break; if(!pick.some(p=>norm(p.es).includes(norm(n.e.es))||norm(n.e.es).includes(norm(p.es)))) pick.push(n.e); }
   pick.forEach(e=>groups.add(e.g));
-  return {t, groups:[...groups], label, mins:minsOf(t), together, ex, soft, hard, fresh, named:pick};
+  // cuántos de cada grupo: "tres de pierna", "2 ejercicios de hombro", "uno de biceps y triceps"
+  const NUM={un:1,uno:1,una:1,dos:2,tres:3,cuatro:4,cinco:5,seis:6,siete:7,ocho:8};
+  const counts={};
+  const re=/\b(\d+|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho)\s+(?:ejercicios?\s+)?(?:de|para)\s+((?:[a-z]+)(?:\s+(?:y|e)\s+(?!(?:\d+|un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho)\b)[a-z]+)?)/g; let mm;
+  while((mm=re.exec(t))){ const n=+mm[1]||NUM[mm[1]]||0; if(!n) continue;
+    const gs=[]; for(const w of mm[2].split(/\s+(?:y|e)\s+/)) for(const [r2,g2] of G_WORDS) if(r2.test(w)){ g2.forEach(g=>{ if(!gs.includes(g)) gs.push(g); }); break; }
+    if(!gs.length) continue;
+    if(gs.length===1) counts[gs[0]]=(counts[gs[0]]||0)+n; else gs.forEach(g=>counts[g]=(counts[g]||0)+n); // "uno de biceps y triceps" = uno de cada
+    gs.forEach(g=>groups.add(g)); }
+  return {t, groups:[...groups], label, mins:minsOf(t), together, ex, soft, hard, fresh, named:pick, counts};
 }
 function autoFocus(){ // si no dice qué: lo que más tiempo lleva sin entrenar
   const opts=[['Empuje',['pecho','hombro','triceps']],['Tracción',['espalda','biceps','trapecio']],['Torso completo',['pecho','espalda','hombro','biceps','triceps']]];
@@ -445,6 +457,7 @@ function buildWorkout(text, seed=0){
   let label=ask.label, groups=ask.groups;
   if(!groups.length){ const f=autoFocus(); label=f[0]; groups=f[1]; }
   if(!label){ const ns=groups.map((g,k)=>{ const n=GNAME[g]||g; return k? n.toLowerCase() : n; }); label = groups.length<=3 ? (ns.length>1 ? ns.slice(0,-1).join(', ')+' y '+ns[ns.length-1] : ns[0]) : 'Torso completo'; }
+  if(label==='Torso completo' && groups.some(g=>/pierna|gluteo|cuadri|femoral/.test(g))) label='Cuerpo completo';
   const mins = ask.mins || 60;
   let N = mins<=30?4 : mins<=45?5 : mins<=60?6 : mins<=75?7 : 8;
   if(ask.soft) N=Math.max(3,N-1);
@@ -454,13 +467,22 @@ function buildWorkout(text, seed=0){
   while(alloc.reduce((a,[,n])=>a+n,0)>N){ const i=alloc.reduce((bi,x,j,arr)=>x[1]/(G_W[x[0]]||1)>arr[bi][1]/(G_W[arr[bi][0]]||1)?j:bi,0); if(alloc[i][1]<=1) break; alloc[i][1]--; }
   while(alloc.reduce((a,[,n])=>a+n,0)<N){ const i=alloc.reduce((bi,x,j,arr)=>x[1]/(G_W[x[0]]||1)<arr[bi][1]/(G_W[arr[bi][0]]||1)?j:bi,0); alloc[i][1]++; }
   if(alloc.reduce((a,[,n])=>a+n,0)>N){ alloc.sort((a,b)=>(G_W[b[0]]||1)-(G_W[a[0]]||1)); alloc=alloc.slice(0,N); }
+  const cg=Object.keys(ask.counts||{});
+  if(cg.length){ // lo que pide manda: esos números exactos y el resto reparte lo que quede
+    const fixed=cg.reduce((a,g)=>a+ask.counts[g],0);
+    const rest=groups.filter(g=>!cg.includes(g)); const left=ask.mins? Math.max(0, N-fixed) : 0;
+    const rw=rest.reduce((a,g)=>a+(G_W[g]||1),0);
+    alloc=[...cg.map(g=>[g, ask.counts[g]]), ...rest.map(g=>[g, rw? Math.round(left*(G_W[g]||1)/rw) : 0])].filter(([,n])=>n>0);
+    if(!ask.mins) N=alloc.reduce((a,[,n])=>a+n,0);
+  }
+  const mins2 = (cg.length && !ask.mins) ? Math.min(90, Math.max(30, Math.round(N*9/5)*5)) : mins;
   const u=usage(); const chosen=[]; const fams=new Set();
   for(const e of ask.named){ chosen.push(e); fams.add(famOf(e)); }
   for(const [g,n] of alloc){
     let have=chosen.filter(e=>e.g===g).length; let newOnes=chosen.filter(e=>!(u[e.id]?.n)).length;
     for(const e of rankGroup(g, ask, u, seed)){
       if(have>=n) break; if(chosen.includes(e) || fams.has(famOf(e))) continue;
-      if(!(u[e.id]?.n) && newOnes >= (ask.fresh?2:1)) continue;
+      if(!(u[e.id]?.n) && !(ask.counts||{})[g] && newOnes >= (ask.fresh?2:1)) continue;
       chosen.push(e); fams.add(famOf(e)); have++; if(!(u[e.id]?.n)) newOnes++;
     }
   }
@@ -469,54 +491,220 @@ function buildWorkout(text, seed=0){
   const big=chosen.filter(isCompound).slice(0,2);
   const ordered=[...big, ...chosen.filter(e=>!big.includes(e))].sort((a,b)=>(a.g==='abdomen')-(b.g==='abdomen'));
   const items=ordered.map(e=>{ const sg=suggest(e.id); const comp=isCompound(e);
-    let n = comp ? (mins>=60 && !ask.soft ? 4 : 3) : 3; if(ask.soft) n=Math.max(2,n-1); if(ask.hard && comp) n=4;
+    let n = comp ? (mins2>=60 && !ask.soft ? 4 : 3) : 3; if(ask.soft) n=Math.max(2,n-1); if(ask.hard && comp) n=4;
     return {x:e.id, n, lo:sg.lo, hi:sg.hi, kg:sg.kg, tip:(u[e.id]?.n? '' : 'Nuevo para ti: mira la foto y empieza con un peso cómodo')}; });
   const together = ask.together===null ? !!S.together : ask.together;
-  const note = `${mins} min · ${items.length} ejercicios. ${ask.soft?'Hoy suave: una serie menos y sin ir al fallo. ':''}${ask.hard?'Hoy a tope: 4 series en los básicos. ':''}Pesos según tu última vez: si llegas al tope de repeticiones, sube.`;
-  return {name:label, mins, together, note, items, text, seed};
+  const note = `${mins2} min · ${items.length} ejercicios. ${ask.soft?'Hoy suave: una serie menos y sin ir al fallo. ':''}${ask.hard?'Hoy a tope: 4 series en los básicos. ':''}Pesos según tu última vez: si llegas al tope de repeticiones, sube.`;
+  return {name:label, mins:mins2, together, note, items, text, seed};
 }
-let REC=null;
-function canListen(){ return !!(window.SpeechRecognition||window.webkitSpeechRecognition); }
+let REC=null, SAMPLE=null, DICT=null;
 function micFallback(msg){
   const ta=$('#asktext'); if(ta){ ta.focus(); ta.setSelectionRange?.(ta.value.length, ta.value.length); }
   let h=$('#michint'); if(!h && ta){ h=document.createElement('div'); h.id='michint'; h.className='sugg'; h.style.cssText='display:block;margin:0'; ta.insertAdjacentElement('afterend', h); }
   if(h) h.innerHTML=msg||'🎙️ Aquí dentro no me dejan usar el micro. Toca el <b>micrófono del teclado</b> (abajo, al lado de la barra espaciadora), habla y luego pulsa <b>Montar mi entreno</b>.';
 }
 const inFrame = (()=>{ try{ return window.top!==window.self; }catch(e){ return true; } })();
+function setAskText(v){ S.askText=v; const el=$('#asktext'); if(el) el.value=v; }
 function listen(){
+  // 1) dictado de Claude (en el ordenador); 2) micro del navegador (web); 3) micro del teclado
+  if(DICT){
+    if(S.listening){ DICT.stop().catch(()=>{}); return; }
+    const base=(($('#asktext')?.value)||'').trim(); let fin=base;
+    DICT.onPartial?.(({text})=>setAskText((fin?fin+' ':'')+text));
+    DICT.onFinal?.(({text})=>{ fin=(fin?fin+' ':'')+text; setAskText(fin); });
+    DICT.onState?.(({state})=>{ const on=state==='listening'; if(on!==S.listening){ S.listening=on; drawAsk(); } });
+    DICT.start().catch(e=>{ S.listening=false; drawAsk(); micFallback(e?.code==='not_granted'?'Sin permiso para el micro: usa el <b>micrófono del teclado</b>.':undefined); });
+    return;
+  }
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!SR || inFrame){ micFallback(); return; }            // dentro de Claude o sin soporte: dictado del teclado
+  if(!SR || inFrame){ micFallback(); return; }
   if(REC){ try{ REC.stop(); }catch(e){} return; }
-  const ta=$('#asktext'); const base=(ta?.value||'').trim();
+  const base=(($('#asktext')?.value)||'').trim();
   let r; try{ r=new SR(); }catch(e){ micFallback(); return; }
   REC=r; r.lang='es-ES'; r.interimResults=true; r.continuous=false;
   let heard=false, started=false;
   r.onstart=()=>{ started=true; }; r.onaudiostart=()=>{ started=true; };
-  r.onresult=ev=>{ heard=true; let s=''; for(const res of ev.results) s+=res[0].transcript; const v=(base?base+' ':'')+s; S.askText=v; const el=$('#asktext'); if(el) el.value=v; };
+  r.onresult=ev=>{ heard=true; let t=''; for(const res of ev.results) t+=res[0].transcript; setAskText((base?base+' ':'')+t); };
   r.onerror=()=>{ REC=null; S.listening=false; drawAsk(); micFallback(); };
-  r.onend=()=>{ const was=REC; REC=null; S.listening=false; drawAsk(); if(heard && (S.askText||'').trim()) genAsk(); else if(was) micFallback('No te he oído. Pulsa otra vez el micro naranja o usa el <b>micrófono del teclado</b>.'); };
+  r.onend=()=>{ const was=REC; REC=null; S.listening=false; drawAsk(); if(!heard && was) micFallback('No te he oído. Pulsa otra vez el micro naranja o usa el <b>micrófono del teclado</b>.'); };
   S.listening=true; drawAsk();
   try{ r.start(); }catch(e){ REC=null; S.listening=false; drawAsk(); micFallback(); return; }
   setTimeout(()=>{ if(REC===r && !started){ try{ r.abort(); }catch(e){} REC=null; S.listening=false; drawAsk(); micFallback(); } }, 2500);
 }
 const ASK_CHIPS=['Empuje','Tracción','Torso completo','Pecho y tríceps','Espalda y bíceps','Hombro y brazos'];
+const MOODS=[['ganas','🔥 Con ganas'],['normal','🙂 Normal'],['cansado','😮‍💨 Cansado']];
+const TIMES=[30,45,60,90];
+function ck(){ return S.ck || (S.ck={mood:null, mins:null, with:null}); }
 function askCard(){
-  return `<div class="card stack coach" id="askcard"><div class="row" style="gap:12px;align-items:flex-start"><div class="grow"><div class="small" style="color:var(--or2);font-weight:800;letter-spacing:.08em">TU ENTRENADOR</div><h3 style="font-size:21px;margin-top:2px">¿Qué entrenamos hoy?</h3><div class="mut small">Dímelo hablando: qué quieres, cuánto tiempo y si vas con ${esc(nameOf(S.partner)||'Diego')}. Yo elijo los ejercicios y los pesos.</div></div>
+  const c=ck(); const pn=esc(nameOf(S.partner)||'Diego');
+  const chip=(act,id,label,on)=>`<button class="chip ${on?'on':''}" data-act="${act}" data-id="${id}" aria-pressed="${!!on}">${label}</button>`;
+  return `<div class="card stack coach" id="askcard"><div class="row" style="gap:12px;align-items:flex-start"><div class="grow"><div class="small" style="color:var(--or2);font-weight:800;letter-spacing:.08em">TU ENTRENADOR${SAMPLE?' · CON CLAUDE':''}</div><h3 style="font-size:21px;margin-top:2px">¿Qué entrenamos hoy?</h3></div>
     <button class="mic ${S.listening?'on':''}" data-act="listen" aria-label="${S.listening?'Parar':'Hablar'}">${S.listening?'<span class="pulse"></span>':''}<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button></div>
-    <textarea id="asktext" rows="2" placeholder="Ej.: «pecho y tríceps, tengo 45 minutos y voy con ${esc(nameOf(S.partner)||'Diego')}»" aria-label="Qué quieres entrenar">${esc(S.askText||'')}</textarea>
-    <div class="row wrap" style="gap:6px">${ASK_CHIPS.map(c=>`<button class="chip" data-act="askchip" data-id="${esc(c)}">${esc(c)}</button>`).join('')}${['30 min','45 min','60 min','90 min'].map(c=>`<button class="chip" data-act="askchip" data-id="${c}">${c}</button>`).join('')}</div>
-    <button class="btn" data-act="genask" style="width:100%">Montar mi entreno</button>
-    <div class="small mut" style="text-align:center">¿Prefieres que lo piense Claude? <a href="#" data-act="askclaude" style="color:var(--bl);font-weight:700">Mándaselo a Claude</a></div></div>`;
+    <div class="ckq"><b>¿Cómo vienes hoy?</b><div class="row wrap" style="gap:6px">${MOODS.map(([k,l])=>chip('ckmood',k,l,c.mood===k)).join('')}</div></div>
+    <div class="ckq"><b>¿Cuánto tiempo tienes?</b><div class="row wrap" style="gap:6px">${TIMES.map(m=>chip('ckmins',m,m+' min',c.mins===m)).join('')}</div></div>
+    ${S.partner||true?`<div class="ckq"><b>¿Vas con ${pn}?</b><div class="row wrap" style="gap:6px">${chip('ckwith','1','Sí, juntos',c.with===true)}${chip('ckwith','0','Voy solo',c.with===false)}</div></div>`:''}
+    <div class="ckq"><b>¿Qué te apetece? ¿Algo especial?</b>
+    <textarea id="asktext" rows="2" placeholder="Ej.: «full body, pero 3 de pierna, 2 de hombro y uno de bíceps y tríceps»" aria-label="Qué te apetece entrenar">${esc(S.askText||'')}</textarea>
+    <div class="row wrap" style="gap:6px">${ASK_CHIPS.map(x=>`<button class="chip sm" data-act="askchip" data-id="${esc(x)}">${esc(x)}</button>`).join('')}</div></div>
+    <button class="btn" data-act="genask" id="genbtn" style="width:100%">Montar mi entreno</button></div>`;
 }
-function drawAsk(){ const c=$('#askcard'); if(c){ const v=$('#asktext')?.value; if(v!==undefined) S.askText=v; c.outerHTML=askCard(); } }
-function genAsk(seed=0){
-  const text=($('#asktext')?.value ?? S.askText ?? '').trim(); S.askText=text;
-  const w=buildWorkout(text, seed); if(!w.items.length){ toast('No encuentro ejercicios con eso. Prueba con otras palabras'); return; }
-  S.gen=w; openGen();
+function drawAsk(){ if(S.wiz){ drawWiz(); return; } const c=$('#askcard'); if(c){ const v=$('#asktext')?.value; if(v!==undefined) S.askText=v; c.outerHTML=askCard(); } }
+
+/* ---------- "¿Preparamos el entreno?" (asistente al abrir) ---------- */
+const WIZ_G=[['pecho','Pecho'],['espalda','Espalda'],['hombro','Hombro'],['biceps','Bíceps'],['triceps','Tríceps'],['pierna','Pierna'],['abdomen','Abdomen'],['trapecio','Trapecio']];
+function wizMap(g){ const e={g, mp: g==='pierna'?['quadriceps','glutes','hamstrings','calves']:g==='espalda'?['lats','middle back','lower back']:GMUS[g]}; let m=bodyMap(e,56).replace(/<text[^>]*>[^<]*<\/text>/g,''); if(LIGHT) m=m.replace(/#3C4048/g,'#D3D7DE').replace(/#5A5F69/g,'#B9BFC9'); return m; }
+const WIZ_STEPS=['mood','time','with','what'];
+const WIZ_LOAD=['Mirando tus últimos pesos…','Tirando de tus favoritos…','Cuadrando el tiempo…','Ordenando: básicos primero…','Casi listo…'];
+function wizOn(){ return !!S.wiz; }
+function openWiz(intro){ S.wiz={step: intro?'hi':'mood', sel:{}, dir:1}; S.ck={mood:null, mins:null, with:null}; S.askText=''; drawWiz(); }
+function closeWiz(mark){ if(mark) try{ localStorage.setItem('pump.wiz', todayStr()); }catch(e){} clearInterval(S.wizT); S.wiz=null; const w=$('#wiz'); if(w) w.innerHTML=''; document.body.classList.remove('wizon'); }
+function shouldWiz(){
+  if(!S.me || S.cur || S.wiz || todayPlan()) return false;
+  const t0=new Date(); t0.setHours(0,0,0,0);
+  if(S.workouts.some(w=>w.uid===S.me && w.start>=t0.getTime())) return false;
+  try{ if(localStorage.getItem('pump.wiz')===todayStr()) return false; }catch(e){}
+  return true;
+}
+function wizNext(){ const w=S.wiz; const i=WIZ_STEPS.indexOf(w.step); w.dir=1; w.step=WIZ_STEPS[Math.min(WIZ_STEPS.length-1, i+1)]; drawWiz(); }
+function wizBack(){ const w=S.wiz; const i=WIZ_STEPS.indexOf(w.step); w.dir=-1; if(i<=0){ closeWiz(true); return; } w.step=WIZ_STEPS[i-1]; drawWiz(); }
+function wizGroupsText(){
+  const sel=S.wiz?.sel||{}; const NUMW=['','uno','dos','tres','cuatro'];
+  const counted=[], auto=[];
+  for(const [g,l] of WIZ_G){ const v=sel[g]; if(v===undefined) continue; if(v===0) auto.push(l.toLowerCase()); else counted.push(`${v===1?'uno':NUMW[v]} de ${l.toLowerCase()}`); }
+  const j=a=>a.length>1? a.slice(0,-1).join(', ')+' y '+a[a.length-1] : (a[0]||'');
+  return [auto.length?j(auto):'', counted.length?j(counted):''].filter(Boolean).join(', con ');
+}
+function wizSummary(){
+  const c=ck(); const bits=[];
+  if(c.mood) bits.push(MOODS.find(m=>m[0]===c.mood)?.[1]);
+  if(c.mins) bits.push('⏱ '+c.mins+' min');
+  if(c.with!==null) bits.push(c.with?'👯 Con '+esc(nameOf(S.partner)||'Diego'):'🎧 Solo');
+  return bits.length? `<div class="wsum">${bits.map(b=>`<span>${b}</span>`).join('')}</div>` : '';
+}
+function drawWiz(){
+  const host=$('#wiz'); if(!host) return; const w=S.wiz; if(!w){ host.innerHTML=''; return; }
+  const ta=$('#asktext'); if(ta) S.askText=ta.value;
+  document.body.classList.add('wizon');
+  const c=ck(); const pn=esc(nameOf(S.partner)||'Diego'); const name=esc(S.names[S.me]||'');
+  const big=(act,id,emo,label,sub,on)=>`<button class="wopt ${on?'on':''}" data-act="${act}" data-id="${id}" aria-pressed="${!!on}"><span class="we">${emo}</span><span class="grow"><b>${label}</b>${sub?`<small>${sub}</small>`:''}</span></button>`;
+  const i=WIZ_STEPS.indexOf(w.step);
+  const dots= i>=0? `<div class="wdots">${WIZ_STEPS.map((_,k)=>`<i class="${k<=i?'on':''}"></i>`).join('')}</div>` : '';
+  const top=`<div class="wtop">${i>=0?`<button class="wlink" data-act="wizback" aria-label="Atrás">‹</button>`:'<span></span>'}${dots}<button class="wlink" data-act="wizskip">Ahora no</button></div>`;
+  let body='';
+  if(w.step==='hi'){
+    body=`<div class="wcenter"><div class="wbell">🏋️</div><div class="wkick">${new Date().toLocaleDateString('es-ES',{weekday:'long'}).toUpperCase()}</div>
+      <h1 class="wh">${name?`¡Hola, ${name}!<br>`:''}¿Preparamos el entreno?</h1>
+      <p class="mut">Cuatro toques y ${SAMPLE?'Claude te lo monta':'te lo monto'} a tu medida.</p>
+      <button class="btn wgo" data-act="wizgo">¡Vamos! 💪</button>
+      <button class="wlink" data-act="wizskip" style="margin-top:6px">Hoy no, gracias</button></div>`;
+  } else if(w.step==='mood'){
+    body=`<div class="wq"><div class="wkick">1 · ÁNIMO</div><h2 class="wh">¿Cómo vienes hoy?</h2>
+      ${big('wmood','ganas','🔥','Con ganas','A tope: series fuertes en los básicos',c.mood==='ganas')}
+      ${big('wmood','normal','🙂','Normal','Lo de siempre',c.mood==='normal')}
+      ${big('wmood','cansado','😮‍💨','Cansado','Algo más suave, sin ir al fallo',c.mood==='cansado')}
+      <button class="wlink" data-act="wiznext">Saltar ›</button></div>`;
+  } else if(w.step==='time'){
+    body=`<div class="wq"><div class="wkick">2 · TIEMPO</div><h2 class="wh">¿Cuánto tiempo tienes?</h2>
+      <div class="wgrid">${[[30,'⚡','Exprés'],[45,'⏱','Corto'],[60,'💪','Normal'],[90,'🦍','Largo']].map(([m,e,l])=>`<button class="wtile ${c.mins===m?'on':''}" data-act="wmins" data-id="${m}"><span class="we">${e}</span><b>${m} min</b><small>${l}</small></button>`).join('')}</div>
+      <button class="wlink" data-act="wiznext">Saltar ›</button></div>`;
+  } else if(w.step==='with'){
+    body=`<div class="wq"><div class="wkick">3 · COMPAÑÍA</div><h2 class="wh">¿Vas con ${pn}?</h2>
+      ${big('wwith','1','👯',`Sí, con ${pn}`,'Se guarda a los dos',c.with===true)}
+      ${big('wwith','0','🎧','Voy solo','Solo para ti',c.with===false)}
+      <button class="wlink" data-act="wiznext">Saltar ›</button></div>`;
+  } else if(w.step==='what'){
+    const sel=w.sel; const gt=wizGroupsText();
+    body=`<div class="wq"><div class="wkick">4 · LO QUE TE APETECE</div><h2 class="wh">¿Qué quieres trabajar?</h2>
+      <p class="mut small" style="margin:-4px 0 2px">Toca un músculo. Vuelve a tocar para decir cuántos ejercicios.</p>
+      <div class="wgrid g4">${WIZ_G.map(([g,l])=>{ const v=sel[g]; const on=v!==undefined; return `<button class="wtile sm ${on?'on':''}" data-act="wgrp" data-id="${g}" aria-pressed="${on}"><span class="wmap" aria-hidden="true">${wizMap(g)}</span><b>${l}</b>${on?`<span class="wbadge">${v===0?'✓':v+' ej.'}</span>`:''}</button>`; }).join('')}</div>
+      ${gt?`<div class="wsay">«${esc(gt)}»</div>`:''}
+      <div class="ckq"><b>¿Algo especial? Dilo o escríbelo</b>
+      <div class="row" style="gap:10px;align-items:flex-start"><textarea id="asktext" class="grow" rows="2" placeholder="Ej.: «nada de máquinas», «quiero probar algo nuevo», «incluye dominadas»" aria-label="Algo especial">${esc(S.askText||'')}</textarea>
+      <button class="mic ${S.listening?'on':''}" data-act="listen" aria-label="${S.listening?'Parar':'Hablar'}">${S.listening?'<span class="pulse"></span>':''}<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button></div>
+      <div class="row wrap" style="gap:6px">${ASK_CHIPS.map(x=>`<button class="chip sm" data-act="askchip" data-id="${esc(x)}">${esc(x)}</button>`).join('')}</div></div>
+      ${wizSummary()}
+      <button class="btn wgo" data-act="wizmake" id="genbtn">${SAMPLE?'✨ ¡Prepáralo, Claude!':'✨ ¡Prepáralo!'}</button></div>`;
+  } else if(w.step==='load'){
+    body=`<div class="wcenter"><div class="wbell spin">🏋️</div><h2 class="wh">${SAMPLE&&w.by!=='pump'?'Claude está montando tu entreno':'Montando tu entreno'}</h2><p class="mut" id="wload">${WIZ_LOAD[0]}</p>${wizSummary()}</div>`;
+  }
+  host.innerHTML=`<div class="wiz" role="dialog" aria-modal="true" aria-label="Preparar el entreno">${w.step==='load'?'':top}<div class="wbody ${w.dir<0?'back':''}" key="${w.step}">${body}</div></div>`;
+  clearInterval(S.wizT);
+  if(w.step==='load'){ let k=0; S.wizT=setInterval(()=>{ const el=$('#wload'); if(!el){ clearInterval(S.wizT); return; } k=(k+1)%WIZ_LOAD.length; el.textContent=WIZ_LOAD[k]; }, 1400); }
+}
+function prepCard(again){
+  if(again) return `<button class="card prep sm" data-act="wizopen"><span class="we">✨</span><span class="grow"><b>Preparar otro entreno</b><small>Dime cómo vienes y qué te apetece</small></span><span class="arrow">›</span></button>`;
+  return `<button class="card prep" data-act="wizopen"><span class="we">🏋️</span><span class="grow"><small class="kick">TU ENTRENADOR${SAMPLE?' · CON CLAUDE':''}</small><b>¿Preparamos el entreno?</b><small>Cuatro toques: ánimo, tiempo, ${esc(nameOf(S.partner)||'Diego')} y lo que te apetece</small></span><span class="arrow">›</span></button>`;
+}
+function askFullText(){
+  const c=ck(); const parts=[];
+  if(c.mood==='cansado') parts.push('hoy estoy cansado'); else if(c.mood==='ganas') parts.push('hoy vengo con ganas, a tope');
+  if(c.mins) parts.push(c.mins+' min');
+  if(c.with===true) parts.push('voy con '+(nameOf(S.partner)||'Diego')); else if(c.with===false) parts.push('voy solo');
+  const free=(($('#asktext')?.value ?? S.askText ?? '')+'').trim(); S.askText=free;
+  const gt=S.wiz? wizGroupsText() : '';
+  return {free, full:[gt, free, ...parts].filter(Boolean).join('. ')};
+}
+function claudePrompt(full){
+  const u=usage(); const favs=new Set(S.favs);
+  const done=Object.entries(u).filter(([x,o])=>o.n && S.exById[x]).sort((a,b)=>b[1].n-a[1].n).slice(0,60)
+    .map(([x,o])=>{ const sg=suggest(x); return `${x} ${S.exById[x].es} · ${o.n} veces · último ${sg.kg} kg`; }).join('\n');
+  const cat=GROUPS.map(([g,l])=>`# ${l}\n`+S.ex.filter(e=>e.g===g).map(e=>`${e.id} ${e.es}${favs.has(e.id)?' ★':''}`).join('\n')).join('\n');
+  const last=S.workouts.filter(w=>w.uid===S.me&&w.end).sort((a,b)=>b.start-a.start).slice(0,3)
+    .map(w=>`${new Date(w.start).toLocaleDateString('es-ES')}: ${(w.items||[]).map(it=>S.exById[it.x]?.es).filter(Boolean).join(', ')}`).join('\n');
+  return `Eres el entrenador personal de Pump, la app de gimnasio de ${nameOf(S.me)||'Iñaki'} (entrena con su amigo ${nameOf(S.partner)||'Diego'}). Objetivo: ganar músculo y definir. Normalmente no entrena pierna salvo que lo pida.
+
+LO QUE PIDE HOY (cúmplelo al pie de la letra: si dice cuántos ejercicios de cada grupo, pon EXACTAMENTE esos; si dice la duración, ajústala; si nombra ejercicios, inclúyelos; si pone restricciones, respétalas):
+"""${full}"""
+
+Reglas:
+- Unos 8-10 min por ejercicio con 3 series (30 min ≈ 4 ejercicios, 45 ≈ 5, 60 ≈ 6, 90 ≈ 8), salvo que pida un número concreto.
+- Orden: compuestos pesados primero, aislamiento después, abdomen al final.
+- Prioriza los que ya hace (historial) y los favoritos (★). Como mucho 1 ejercicio nuevo, salvo que pida variar.
+- Cansado: 1 serie menos y nada de fallo. Con ganas: 4 series en los básicos.
+- Repeticiones: 8-12 en general; 12-15 en abdomen, elevaciones laterales/frontales, face pull, pájaros, encogimientos y patada de tríceps.
+- No repitas dos ejercicios casi iguales.
+- Usa SOLO ids del catálogo.
+
+Últimos entrenos:
+${last||'(ninguno)'}
+
+Su historial (id, nombre, veces, último peso):
+${done||'(sin historial)'}
+
+Catálogo:
+${cat}
+
+Responde SOLO con JSON, sin texto alrededor:
+{"name":"nombre corto del entreno","mins":número,"together":true|false|null,"note":"1-2 frases en español, de tú, explicando cómo has cuadrado lo que pidió","items":[{"x":"e0","n":3,"lo":8,"hi":12,"tip":"opcional, muy corto"}]}`;
+}
+async function genAsk(seed=0){
+  const {free, full}=askFullText();
+  const btn=$('#genbtn');
+  const ask = full.trim() || 'lo que me toque según mis últimos entrenos';
+  if(S.wiz){ S.wiz.step='load'; S.wiz.by=SAMPLE?'claude':'pump'; drawWiz(); }
+  if(SAMPLE && !seed){
+    if(btn){ btn.disabled=true; btn.textContent='Claude está montando tu entreno…'; }
+    try{
+      const r=await SAMPLE.json(claudePrompt(ask), {modelTier:'default'});
+      const items=(r?.items||[]).filter(it=>S.exById[it?.x]).slice(0,12).map(it=>{ const sg=suggest(it.x); const lo=+it.lo||sg.lo, hi=+it.hi||sg.hi;
+        return {x:it.x, n:Math.max(1,Math.min(6,+it.n||3)), lo, hi, kg:sg.kg, tip:String(it.tip||'').slice(0,160)}; });
+      if(items.length){
+        const together = typeof r.together==='boolean' ? r.together : (ck().with ?? !!S.together);
+        S.gen={name:String(r.name||'Entreno de hoy').slice(0,60), mins:+r.mins||ck().mins||60, together, note:String(r.note||'').slice(0,400), items, text:full, seed:0, by:'claude'};
+        closeWiz(true); openGen(); if(btn){ btn.disabled=false; btn.textContent='Montar mi entreno'; } return;
+      }
+    }catch(e){ if(e?.code==='not_granted') SAMPLE=null; toast(e?.code==='rate_limited'?'Claude está saturado: lo monto yo con las reglas':'No he podido preguntar a Claude: lo monto yo'); }
+    if(btn){ btn.disabled=false; btn.textContent='Montar mi entreno'; }
+  }
+  if(S.wiz && !SAMPLE) await new Promise(r=>setTimeout(r,1600));
+  const w=buildWorkout(full, seed); if(!w.items.length){ if(S.wiz){ S.wiz.step='what'; drawWiz(); } toast('No encuentro ejercicios con eso. Prueba con otras palabras'); return; }
+  closeWiz(true);
+  if(ck().with!==null) w.together=ck().with;
+  w.by='pump'; S.gen=w; openGen();
 }
 function openGen(){
   const g=S.gen; if(!g) return;
-  openSheet(`<div class="stack"><div class="row"><div class="grow"><div class="small" style="color:var(--or2);font-weight:800;letter-spacing:.08em">TU ENTRENO DE HOY</div><h2 style="font-size:24px">${esc(g.name)}</h2></div><button class="btn sec sm" data-act="close" aria-label="Cerrar">${ic('x',18)}</button></div>
+  openSheet(`<div class="stack"><div class="row"><div class="grow"><div class="small" style="color:var(--or2);font-weight:800;letter-spacing:.08em">TU ENTRENO DE HOY · ${g.by==='claude'?'MONTADO POR CLAUDE':'MONTADO POR PUMP'}</div><h2 style="font-size:24px">${esc(g.name)}</h2></div><button class="btn sec sm" data-act="close" aria-label="Cerrar">${ic('x',18)}</button></div>
   ${g.text?`<div class="small mut">«${esc(g.text)}»</div>`:''}
   <div class="sugg tip" style="margin:0">${esc(g.note)}</div>
   ${S.partner?`<div class="card row" style="padding:10px 14px"><div class="grow"><b>Con ${esc(nameOf(S.partner))}</b><div class="mut small">${g.together?'Se guarda a los dos':'Solo para ti'}</div></div><button class="switch" role="switch" aria-checked="${!!g.together}" aria-label="Vamos juntos" data-act="gentog"></button></div>`:''}
@@ -536,9 +724,9 @@ function genSwap(i){
 async function genSave(start){
   const g=S.gen; if(!g||!g.items.length) return;
   const id='rg'+uid();
-  const doc={uid:S.me, claude:true, auto:true, date:todayStr(), created:Date.now(), name:g.name, mins:g.mins, together:!!g.together, note:g.note, items:g.items};
+  const doc={uid:S.me, claude:true, auto:g.by!=='claude', date:todayStr(), created:Date.now(), name:g.name, mins:g.mins, together:!!g.together, note:g.note, items:g.items};
   try{ await db.doc('routines/'+id).set(doc); }catch(e){ toast('No se pudo guardar'); return; }
-  closeSheet(); S.gen=null; S.askText='';
+  closeSheet(); S.gen=null; S.askText=''; S.ck=null;
   if(start){ if(g.together && S.partner) S.together=true; newWorkout(g.name, g.items.map(it=>({...it, force:true})), id); }
   else { toast('Guardado en Hoy'); render(); }
 }
@@ -559,7 +747,7 @@ function viewHome(){
   let h=`<div class="stack">
   <div><div class="mut small">${esc(new Date().toLocaleDateString('es-ES',{weekday:'long',day:'numeric',month:'long'}))}</div><h2 style="font-size:28px;margin-top:2px">${greet}</h2></div>
   <div class="week">${DAYS.map((d,i)=>`<div class="${i===today?'today':''}">${d}<div class="dot ${doneDays.has(i)?'done':''}"></div></div>`).join('')}</div>`;
-  if(S.me && !S.cur) h+=(todayPlan()?'':askCard())+levelCard(career(mine), true)+weekChallenge();
+  if(S.me && !S.cur) h+=(todayPlan()?'':prepCard())+levelCard(career(mine), true)+weekChallenge();
   if(S.cur){
     const n=(S.cur.items||[]).reduce((a,it)=>a+(it.sets||[]).filter(s=>s.ok).length,0);
     h+=`<div class="card" style="border-color:var(--or)"><div class="small" style="color:var(--or2);font-weight:700;letter-spacing:.06em">ENTRENO EN MARCHA</div><h3 style="font-size:20px;margin:4px 0">${esc(S.cur.title||'Entreno')}</h3><div class="mut small">${n} series hechas${S.cur.group?' · juntos con '+esc(nameOf(S.cur.partner)):''}</div><div style="margin-top:12px"><button class="btn" data-act="openlive" style="width:100%">Seguir entreno</button></div></div>`;
@@ -568,7 +756,7 @@ function viewHome(){
     else h+=`<div class="card small mut">Cuando ${S.me?'tu colega':'Diego'} entre en Pump, aquí podrás marcar «Hoy vamos juntos».</div>`;
     const tp=todayPlan();
     if(tp) h+=`<div class="card stack today-plan"><div class="row"><div class="grow"><div class="small" style="color:var(--bl);font-weight:800;letter-spacing:.08em">PLAN DE HOY · HECHO POR ${tp.auto?'PUMP':'CLAUDE'}</div><h3 style="font-size:22px;margin-top:4px">${esc(tp.name)}</h3><div class="mut small">${(tp.items||[]).length} ejercicios${tp.mins?' · '+esc(tp.mins)+' min':''}${tp.together?' · juntos con '+esc(nameOf(S.partner)):''}</div></div></div>${tp.note?`<div class="sugg tip" style="margin:0">${esc(tp.note)}</div>`:''}<div class="list">${(tp.items||[]).filter(it=>S.exById[it.x]).map(it=>`<div class="li" style="padding:8px 0"><img src="${img(it.x)}" alt=""><div class="grow small"><b>${esc(S.exById[it.x].es)}</b><div class="mut">${esc(it.n)} × ${esc(it.lo||'')}–${esc(it.hi||'')}${(()=>{ const k=(it.kg!==undefined&&it.kg!==''&&it.kg!==null)?it.kg:suggest(it.x).kg; return k===''?'':(k===0?' · peso corporal':' · '+esc(k)+' kg'); })()}</div></div></div>`).join('')}</div><button class="btn" data-act="startr" data-id="${esc(tp.id)}" style="width:100%">Empezar el plan de hoy</button></div>`;
-    if(tp) h+=askCard();
+    if(tp) h+=prepCard(true);
     const rs=S.routines.filter(r=>!isClaude(r));
     if(rs.length){
       h+=`<div class="row" style="justify-content:space-between;margin-top:4px"><h3 style="font-size:18px">Tus rutinas</h3><span class="mut small">Toca una para empezar</span></div>`;
@@ -739,7 +927,7 @@ function renderTimer(){
 /* ---------- plan ---------- */
 function viewPlan(){
   const p=S.plan;
-  let h=`<div class="stack"><h2 style="font-size:24px">Tu plan</h2>${askCard()}
+  let h=`<div class="stack"><h2 style="font-size:24px">Tu plan</h2>${prepCard()}
   <div class="card stack today-plan"><div><b style="font-size:17px">O pídeselo a Claude, sin copiar nada</b><div class="mut small" style="margin-top:4px">En tu chat de Claude di, por ejemplo: <i style="color:var(--ink)">«Pump: hoy quiero pecho y tríceps, tengo una hora y voy con Diego»</i>. Claude mira tus pesos, récords y favoritos, monta el entreno y aparece solo en <b>Hoy</b>. También puedes preguntarle <i style="color:var(--ink)">«¿cómo voy en press banca?»</i>.</div></div><a class="btn blue" href="https://claude.ai/new" target="_blank" rel="noopener">Abrir Claude</a></div>
   <h3 style="font-size:17px;margin-top:6px" class="mut">Otra forma: copiar y pegar</h3>
   <div class="card stack"><div><b>1 · Copia las instrucciones</b><div class="mut small">Llevan tus favoritos, tus últimos pesos y la lista de ejercicios de Pump.</div></div><button class="btn" data-act="copyprompt">${ic('copy',18,'#0E0F12')} Copiar instrucciones</button><div id="promptbox"></div></div>
@@ -909,9 +1097,22 @@ document.addEventListener('click', async ev=>{
   if(a==='ficha'){ openFicha(id); return; }
   if(a==='fav'){ ev.stopPropagation(); const f=new Set(S.favs); f.has(id)?f.delete(id):f.add(id); S.favs=[...f]; render(); if(pick) drawPicker(); else if($('#layer .sheet')) openFicha(id); try{ await db.doc('favs/'+S.me).set({ids:S.favs}); }catch(e){ toast('No se pudo guardar el favorito'); } return; }
   if(a==='listen'){ listen(); return; }
-  if(a==='askchip'){ const ta=$('#asktext'); const cur=(ta?.value||'').trim(); const add=id; const v = /min$/.test(add) ? cur.replace(/\b\d+\s*min(utos)?\b/g,'').trim()+(cur?', ':'')+add : (cur? cur+', '+add.toLowerCase() : add); S.askText=v.replace(/^,\s*/,''); if(ta) ta.value=S.askText; return; }
+  if(a==='wizopen'){ openWiz(false); return; }
+  if(a==='wizgo'){ S.wiz.dir=1; S.wiz.step='mood'; drawWiz(); return; }
+  if(a==='wizskip'){ closeWiz(true); render(); return; }
+  if(a==='wiznext'){ wizNext(); return; }
+  if(a==='wizback'){ wizBack(); return; }
+  if(a==='wmood'){ ck().mood=id; drawWiz(); setTimeout(()=>S.wiz?.step==='mood'&&wizNext(), 260); return; }
+  if(a==='wmins'){ ck().mins=+id; drawWiz(); setTimeout(()=>S.wiz?.step==='time'&&wizNext(), 260); return; }
+  if(a==='wwith'){ ck().with=id==='1'; drawWiz(); setTimeout(()=>S.wiz?.step==='with'&&wizNext(), 260); return; }
+  if(a==='wgrp'){ const sel=S.wiz.sel; const v=sel[id]; if(v===undefined) sel[id]=0; else if(v>=4) delete sel[id]; else sel[id]=v+1; drawWiz(); return; }
+  if(a==='wizmake'){ genAsk(0); return; }
+  if(a==='ckmood'){ const c=ck(); c.mood = c.mood===id? null : id; drawAsk(); return; }
+  if(a==='ckmins'){ const c=ck(); c.mins = c.mins===+id? null : +id; drawAsk(); return; }
+  if(a==='ckwith'){ const c=ck(); const v=id==='1'; c.with = c.with===v? null : v; drawAsk(); return; }
+  if(a==='askchip'){ const ta=$('#asktext'); const cur=((ta?.value)||'').trim(); setAskText(cur? cur+', '+id.toLowerCase() : id); return; }
   if(a==='genask'){ genAsk(0); return; }
-  if(a==='genagain'){ genAsk((S.gen?.seed||0)+1); return; }
+  if(a==='genagain'){ const sd=(S.gen?.seed||0)+1; const w=buildWorkout(S.gen?.text||askFullText().full, sd); if(ck().with!==null) w.together=ck().with; w.by='pump'; S.gen=w; openGen(); return; }
   if(a==='askclaude'){ ev.preventDefault(); askClaude(); return; }
   if(a==='gentog'){ if(S.gen){ S.gen.together=!S.gen.together; openGen(); } return; }
   if(a==='genswap'){ genSwap(i); return; }
@@ -942,6 +1143,7 @@ document.addEventListener('click', async ev=>{
   if(a==='planfix'){ const it=S.plan.days[+t.dataset.d].items[i]; openPicker({title:'¿Cuál es «'+it.raw+'»?', onPick:async x=>{ it.x=x; S.maps['p:'+norm(it.raw)]=x; render(); try{ await db.doc('maps/'+S.me).set({m:S.maps}); }catch(e){} }}); return; }
   if(a==='saveplan'){ t.disabled=true; for(const r of S.routines.filter(r=>r.plan)){ try{ await db.doc('routines/'+r.id).delete(); }catch(e){} } let o=0; for(const d of S.plan.days){ try{ await db.doc('routines/r'+uid()).set({uid:S.me, plan:true, order:o++, day:d.day, name:d.name, mins:d.mins, items:d.items.filter(it=>S.exById[it.x]).map(it=>({x:it.x, n:it.n, lo:it.lo, hi:it.hi, kg:it.kg}))}); }catch(e){ toast('No se pudo guardar la rutina'); } } S.plan=null; S.planText=''; S.tab='home'; render(); toast('Semana guardada'); return; }
   if(a==='newroutine'){ openPicker({title:'Elige los ejercicios', multi:true, onDone:async xs=>{ const name=(S.routines.length? 'Rutina '+(S.routines.length+1):'Mi rutina'); try{ await db.doc('routines/r'+uid()).set({uid:S.me, plan:false, order:100+S.routines.length, day:'', name, mins:'', items:xs.map(x=>({x, n:3}))}); toast('Rutina creada'); }catch(e){ toast('No se pudo guardar'); } }}); return; }
+  if(a==='logout'){ window.pumpLogout?.(); return; }
   if(a==='delr'){ if(t.dataset.sure!=='1'){ t.dataset.sure='1'; t.textContent='¿Borrar?'; return; } try{ await db.doc('routines/'+id).delete(); }catch(e){} return; }
   if(a==='delw'){ if(t.dataset.sure!=='1'){ t.dataset.sure='1'; t.textContent='¿Borrar?'; return; } try{ await db.doc('workouts/'+id).delete(); }catch(e){} return; }
   if(a==='hevygo'){ hevyGo(t); return; }
@@ -955,7 +1157,6 @@ document.addEventListener('click', async ev=>{
   if(a==='delcustom'){ if(t.dataset.sure!=='1'){ t.dataset.sure='1'; t.textContent='Toca otra vez para borrarlo'; return; } try{ await db.doc('customex/'+id).delete(); closeSheet(); }catch(e){} return; }
   if(a==='warm'){ const s2=S.cur.items[i].sets[j]; s2.w=!s2.w; if(!s2.w) delete s2.w; saveCur(); render(); return; }
   if(a==='ss'){ const it=S.cur.items[i], nx=S.cur.items[i+1]; if(!nx) return; if(it.ss && nx.ss===it.ss){ delete nx.ss; if(!S.cur.items.some((z,k)=>k!==i&&z.ss===it.ss)) delete it.ss; } else { const g=it.ss||('s'+uid().slice(0,4)); it.ss=g; nx.ss=g; } saveCur(); render(); return; }
-  if(a==='logout'){ window.pumpLogout?.(); return; }
   if(a==='theme'){ setTheme(!LIGHT); render(); return; }
   if(a==='ptab'){ S.ptab=id; render(); return; }
   if(a==='pmet'){ S.pmet=id; render(); return; }

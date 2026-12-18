@@ -167,9 +167,9 @@
     profiles: async (ids) => { const o = {}; for (const i of ids) { const u = users.find(x => x.uid === i); if (u) o[i] = {name: u.name}; } return o; }
   };
   window.claude = {use: async (what) => {
+    if (what !== 'db' && what !== 'user') return null; // sin Claude: dictado y Claude no existen aquí
     if (!API) throw new Error('Falta la dirección del servidor (config.js)');
     if (what === 'db') { await (sessionP ||= ensureSession()); return db; }
     if (what === 'user') { await (sessionP ||= ensureSession()); return userApi; }
-    throw new Error('no disponible');
   }};
 })();
