@@ -256,6 +256,14 @@ html.light .next-trophy{border:1px solid rgba(214,160,30,.45)}
 .big-user{min-height:58px;font-size:19px}
 #app{padding-top:max(16px,env(safe-area-inset-top))}
 .userbtn{width:42px;height:42px;border-radius:21px;display:grid;place-items:center;background:var(--s1);border:1px solid #E1E4EA;font:700 16px 'Space Grotesk',sans-serif;color:var(--ink)}
+/* ===== entrenador por voz ===== */
+.coach{border:1px solid rgba(255,106,43,.35);background:radial-gradient(420px 160px at 100% 0%,rgba(255,106,43,.14),transparent 70%),var(--s1)}
+.coach textarea{min-height:64px;resize:none;font:16px/1.4 Inter,system-ui,sans-serif}
+.mic{position:relative;width:64px;height:64px;border-radius:32px;flex:none;display:grid;place-items:center;background:linear-gradient(180deg,#FF8A57,#FF6A2B);color:#fff;box-shadow:0 8px 20px rgba(255,106,43,.35)}
+.mic.on{background:linear-gradient(180deg,#FF6B6B,#E04444)}
+.mic .pulse{position:absolute;inset:-6px;border-radius:40px;border:3px solid rgba(255,106,43,.5);animation:pulse 1.2s ease-out infinite}
+@keyframes pulse{from{transform:scale(.9);opacity:1}to{transform:scale(1.25);opacity:0}}
+html.light .coach{border-color:#FFC7AE;background:radial-gradient(420px 160px at 100% 0%,#FFE9DD,transparent 70%),#fff}
 </style>
 </head>
 <body>
