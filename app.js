@@ -116,6 +116,81 @@ function suggest(x){
 }
 
 
+/* ---------- entrenador: análisis para que mejores ---------- */
+const TEC={
+  drop:{n:'Drop set', i:'⬇️', d:'En la última serie, al terminar baja un 25 % el peso y sigue sin descanso hasta no poder más.'},
+  rp:{n:'Rest-pause', i:'⏸️', d:'En la última serie, al terminar descansa 15 s y saca 2-4 repeticiones más con el mismo peso.'},
+  tempo:{n:'Tempo lento', i:'🐢', d:'Baja en 3 segundos, pausa abajo y sube fuerte. Mismo peso, mucha más tensión.'},
+  top:{n:'Serie top', i:'🎯', d:'Tras calentar, una primera serie pesada de 6-8 repeticiones (+5-10 %); el resto, como siempre.'},
+  ss:{n:'Superserie', i:'🔗', d:'Alterna con el ejercicio de al lado sin descanso; descansa al acabar los dos.'}
+};
+const G_TARGET={pecho:10, espalda:10, hombro:8, biceps:6, triceps:6, abdomen:4, trapecio:4};
+function exScore(z){ return Math.max(...z.sets.map(s=> +s.kg>0 ? e1rm(+s.kg,+s.r) : +s.r)); }
+function exTrend(x){ // sesiones sin mejorar y mejora en ~8 semanas
+  const h=hist(x).filter(z=>Date.now()-z.start<150*864e5); if(h.length<3) return null;
+  const old=[...h].reverse(); let bestS=0, since=0;
+  for(const z of old){ const sc=exScore(z); if(sc>bestS*1.005){ bestS=sc; since=0; } else since++; }
+  const now=exScore(h[0]); const ref=h.find(z=>Date.now()-z.start>=49*864e5) || old[0];
+  const gain = ref && ref!==h[0] ? Math.round((Math.max(...h.filter(z=>z.start>ref.start).map(exScore), now)/exScore(ref)-1)*100) : 0;
+  return {since, gain, n:h.length, last:h[0].start};
+}
+function groupSets(days=14){
+  const t0=Date.now()-days*864e5; const out={};
+  for(const w of S.workouts){ if(w.uid!==S.me || !w.end || w.start<t0) continue;
+    for(const it of (w.items||[])){ const g=S.exById[it.x]?.g; if(!g) continue; out[g]=(out[g]||0)+(it.sets||[]).filter(s=>s.ok && !s.w).length; } }
+  for(const g in out) out[g]=Math.round(out[g]*7/days); return out;
+}
+function weeksStreak(){ const w0=startOfWeek(Date.now()); let k=0; for(;k<30;k++){ const a=w0-(k+1)*7*864e5, b=a+7*864e5; if(!S.workouts.some(w=>w.uid===S.me&&w.end&&w.start>=a&&w.start<b)) break; } return k; }
+function coachInsights(){
+  const mine=S.workouts.filter(w=>w.uid===S.me&&w.end); if(!mine.length) return [];
+  const lastW=Math.max(...mine.map(w=>w.start)); const away=Math.floor((Date.now()-lastW)/(7*864e5));
+  const used=Object.entries(usage()).filter(([x,o])=>o.n && S.exById[x] && lastW-(o.last||0)<45*864e5).map(([x])=>x);
+  const tr=used.map(x=>[x, exTrend(x)]).filter(([,t])=>t);
+  const out=[];
+  const stalled=tr.filter(([,t])=>t.since>=3).sort((a,b)=>b[1].since-a[1].since);
+  const ups=used.filter(x=>suggest(x).up);
+  const gains=tr.filter(([,t])=>t.gain>=5 && t.gain<=60 && t.n>=4).sort((a,b)=>b[1].gain-a[1].gain);
+  const ws=groupSets(14); const active=mine.filter(w=>Date.now()-w.start<14*864e5).length>=2; const low=!active?[]:Object.entries(G_TARGET).filter(([g,t])=>(ws[g]||0)<t*0.6 && used.some(x=>S.exById[x].g===g));
+  if(away>=3) out.push({k:'back', i:'👋', t:`Vuelves tras ${away} semanas. Las 2 primeras sesiones, mismos pesos que la última vez (o un poco menos) y sin ir al fallo: en 2-3 semanas recuperas tu nivel y seguimos subiendo.`});
+  if(stalled.length>=3 && weeksStreak()>=6) out.push({k:'deload', i:'🔋', t:`Llevas ${weeksStreak()} semanas seguidas y ${stalled.length} ejercicios parados: esta semana haz descarga (mismos ejercicios, 2 series y −20 % de peso). La siguiente volverás más fuerte.`});
+  if(ups.length) out.push({k:'up', i:'📈', t:`Toca subir peso en ${ups.slice(0,3).map(x=>`<b>${esc(S.exById[x].es)}</b> (${suggest(x).kg} kg)`).join(', ')}: la última vez llegaste al tope de repeticiones.`});
+  for(const [x,t] of stalled.slice(0,2)){ const e=S.exById[x]; const tec=isCompound(e)?'rp':'drop'; out.push({k:'stall', i:'🧱', t:`<b>${esc(e.es)}</b>: ${t.since} sesiones sin mejorar. La próxima vez metemos <b>${TEC[tec].n.toLowerCase()}</b> en la última serie para romperlo.`}); }
+  for(const [g] of low.slice(0,1)) out.push({k:'low', i:'⚖️', t:`Haces ~${ws[g]||0} series de <b>${(GNAME[g]||g).toLowerCase()}</b> a la semana; para crecer, apunta a ${G_TARGET[g]}+. Lo meto en tu próximo entreno.`});
+  if(gains.length){ const [x,t]=gains[0]; out.push({k:'gain', i:'🔥', t:`<b>${esc(S.exById[x].es)}</b>: +${t.gain} % de fuerza en 2 meses. ¡Se nota!`}); }
+  return out;
+}
+function coachCard(){
+  const ins=coachInsights().slice(0,3); if(!ins.length) return '';
+  return `<div class="card stack coachsay"><div class="small" style="color:var(--or2);font-weight:800;letter-spacing:.08em">TU ENTRENADOR DICE</div>${ins.map(z=>`<div class="row" style="gap:10px;align-items:flex-start"><span style="font-size:22px;line-height:1.2">${z.i}</span><div class="grow small" style="font-size:14.5px">${z.t}</div></div>`).join('')}</div>`;
+}
+function goalOf(x){ const sg=suggest(x); const h=hist(x); if(!h.length) return '';
+  const kgS = v=> +v>0 ? v+' kg' : 'peso corporal';
+  const top0=h[0].sets.filter(z=>r1(+z.kg||0)===r1(+sg.kg||0)); const r0=top0.length? Math.max(...top0.map(z=>+z.r)) : sg.lo;
+  if(Date.now()-h[0].start>=28*864e5) return `${kgS(sg.kg)} × ${r0} (recupera lo de la última vez)`;
+  if(sg.up) return `${kgS(sg.kg)} × ${sg.lo}+ en todas las series (sube)`;
+  const top=h[0].sets.filter(z=>r1(+z.kg||0)===r1(+sg.kg||0)); const r=top.length? Math.max(...top.map(z=>+z.r)) : sg.lo;
+  return `${kgS(sg.kg)} × ${Math.min(r+1, sg.hi)} (una más que la última vez)`;
+}
+function applyCoach(items, o={}){ // objetivos, técnicas, superseries y series extra
+  const ws=groupSets(14); const mood=o.mood; const mins=o.mins||60; const active=S.workouts.filter(w=>w.uid===S.me&&w.end&&Date.now()-w.start<14*864e5).length>=2;
+  items.forEach(it=>{ it.goal=goalOf(it.x); });
+  const hasTec=items.some(it=>it.tec);
+  const lastW=Math.max(0,...S.workouts.filter(w=>w.uid===S.me&&w.end).map(w=>w.start)); const back=Date.now()-lastW>=21*864e5;
+  if(mood!=='cansado' && !hasTec && !(back && !o.force)){
+    let n=0; const maxT = mood==='ganas'?3:2;
+    for(const it of items){ if(n>=maxT) break; const e=S.exById[it.x]; const t=exTrend(it.x); if(!t || t.since<3) continue;
+      it.tec = isCompound(e) ? (t.since%2?'rp':'top') : (t.since%2?'drop':'tempo');
+      it.why = `Llevas ${t.since} sesiones sin mejorar aquí: cambiamos el estímulo.`; n++; }
+    if(mood==='ganas' && n<maxT){ const iso=[...items].reverse().find(it=>!it.tec && !isCompound(S.exById[it.x]) && hist(it.x).length); if(iso){ iso.tec='drop'; iso.why='Vienes con ganas: remata el músculo en la última serie.'; n++; } }
+    // superseries de antagonistas si hay poco tiempo
+    if(mins<=45 || items.length>=7){ const P=[['biceps','triceps'],['pecho','espalda']];
+      for(const [a,b] of P){ const ia=items.findIndex(it=>!it.tec&&!it.ss&&S.exById[it.x]?.g===a&&!isCompound(S.exById[it.x])), ib=items.findIndex(it=>!it.tec&&!it.ss&&S.exById[it.x]?.g===b&&!isCompound(S.exById[it.x]));
+        if(ia>=0&&ib>=0){ const id='s'+uid().slice(0,4); const A=items[ia], B=items[ib]; A.ss=B.ss=id; A.tec=B.tec='ss'; A.why=B.why='Superserie para ahorrar tiempo sin perder series.'; items.splice(items.indexOf(B),1); items.splice(items.indexOf(A)+1,0,B); } } }
+  }
+  if(!o.keepSets){ const seen=new Set(); for(const it of items){ const g=S.exById[it.x]?.g; if(!g||seen.has(g)||!G_TARGET[g]) continue; seen.add(g); if(active && (ws[g]||0)<G_TARGET[g]*0.6 && it.n<5 && mood!=='cansado'){ it.n++; it.why=(it.why?it.why+' ':'')+`Vas corto de series de ${(GNAME[g]||g).toLowerCase()}: una serie extra.`; } } }
+  return items;
+}
+
 /* ---------- carrera: niveles, divisiones, trofeos y reto semanal ---------- */
 const LEVELS=[['Rookie',0,'#B9BDC6'],['Titular',1500,'#5AA9FF'],['All-Star',6000,'#FF6A2B'],['MVP',15000,'#F5C451'],['Hall of Fame',30000,'#B48CFF'],['Leyenda',60000,'#B48CFF']];
 const TIERS=[['Bronce','#D08B57'],['Plata','#D4D8DF'],['Oro','#F5C451'],['Platino','#8FE0FF']];
@@ -493,8 +568,9 @@ function buildWorkout(text, seed=0){
   const items=ordered.map(e=>{ const sg=suggest(e.id); const comp=isCompound(e);
     let n = comp ? (mins2>=60 && !ask.soft ? 4 : 3) : 3; if(ask.soft) n=Math.max(2,n-1); if(ask.hard && comp) n=4;
     return {x:e.id, n, lo:sg.lo, hi:sg.hi, kg:sg.kg, tip:(u[e.id]?.n? '' : 'Nuevo para ti: mira la foto y empieza con un peso cómodo')}; });
+  applyCoach(items, {mood: ask.soft?'cansado':ask.hard?'ganas':(S.ck?.mood||null), mins:mins2});
   const together = ask.together===null ? !!S.together : ask.together;
-  const note = `${mins2} min · ${items.length} ejercicios. ${ask.soft?'Hoy suave: una serie menos y sin ir al fallo. ':''}${ask.hard?'Hoy a tope: 4 series en los básicos. ':''}Pesos según tu última vez: si llegas al tope de repeticiones, sube.`;
+  const note = `${mins2} min · ${items.length} ejercicios. ${ask.soft?'Hoy suave: una serie menos y sin ir al fallo. ':''}${ask.hard?'Hoy a tope: 4 series en los básicos. ':''}${items.some(it=>it.tec)?'Hoy hay técnicas para que sigas progresando: mira el porqué en cada ejercicio. ':''}Cada ejercicio lleva tu objetivo 🎯: supéralo y habrás mejorado.`;
   return {name:label, mins:mins2, together, note, items, text, seed};
 }
 let REC=null, SAMPLE=null, DICT=null;
@@ -665,6 +741,18 @@ Reglas:
 - No repitas dos ejercicios casi iguales.
 - Usa SOLO ids del catálogo.
 
+TU TRABAJO ES QUE MEJORE, no repetir lo de siempre. Usa el análisis:
+- Si un ejercicio lleva 3+ sesiones sin mejorar, cambia el estímulo: técnica (tec) o una variante parecida.
+- Si un músculo va corto de series semanales, dale una serie más o un ejercicio más.
+- Con poco tiempo, junta antagonistas en superserie. Con ganas, remata con un drop set. Cansado: sin técnicas.
+- Técnicas válidas en "tec": drop (drop set), rp (rest-pause), tempo (bajar en 3 s), top (serie pesada 6-8), ss (superserie; pon el mismo "ss" en los DOS ejercicios, seguidos). Máximo 3 técnicas.
+- En "why" explica en una frase corta por qué ese ejercicio o esa técnica le hace mejorar hoy.
+
+ANÁLISIS DEL ENTRENADOR:
+${coachInsights().map(z=>'- '+z.t.replace(/<[^>]+>/g,'')).join('\n')||'- (nada destacable)'}
+Series por semana (últimas 2 semanas) vs objetivo: ${Object.entries(G_TARGET).map(([g,t])=>`${GNAME[g]} ${groupSets(14)[g]||0}/${t}`).join(', ')}
+Estancados: ${Object.keys(usage()).map(x=>[x,exTrend(x)]).filter(([x,t])=>t&&t.since>=3&&S.exById[x]).map(([x,t])=>`${x} ${S.exById[x].es} (${t.since} sesiones)`).join('; ')||'ninguno'}
+
 Últimos entrenos:
 ${last||'(ninguno)'}
 
@@ -675,7 +763,7 @@ Catálogo:
 ${cat}
 
 Responde SOLO con JSON, sin texto alrededor:
-{"name":"nombre corto del entreno","mins":número,"together":true|false|null,"note":"1-2 frases en español, de tú, explicando cómo has cuadrado lo que pidió","items":[{"x":"e0","n":3,"lo":8,"hi":12,"tip":"opcional, muy corto"}]}`;
+{"name":"nombre corto del entreno","mins":número,"together":true|false|null,"note":"1-2 frases en español, de tú, explicando cómo has cuadrado lo que pidió","items":[{"x":"e0","n":3,"lo":8,"hi":12,"tec":"opcional: drop|rp|tempo|top|ss","ss":"opcional: misma letra en los dos de la superserie","why":"por qué le hace mejorar, 1 frase","tip":"opcional, técnica de ejecución, muy corto"}]}`;
 }
 async function genAsk(seed=0){
   const {free, full}=askFullText();
@@ -687,7 +775,9 @@ async function genAsk(seed=0){
     try{
       const r=await SAMPLE.json(claudePrompt(ask), {modelTier:'default'});
       const items=(r?.items||[]).filter(it=>S.exById[it?.x]).slice(0,12).map(it=>{ const sg=suggest(it.x); const lo=+it.lo||sg.lo, hi=+it.hi||sg.hi;
-        return {x:it.x, n:Math.max(1,Math.min(6,+it.n||3)), lo, hi, kg:sg.kg, tip:String(it.tip||'').slice(0,160)}; });
+        return {x:it.x, n:Math.max(1,Math.min(6,+it.n||3)), lo, hi, kg:sg.kg, tip:String(it.tip||'').slice(0,160), tec:TEC[it.tec]?it.tec:undefined, why:String(it.why||'').slice(0,200)||undefined, ss:it.ss?String(it.ss).slice(0,8):undefined}; });
+      items.forEach((it,k)=>{ if(it.ss && !items.some((z,j)=>j!==k && z.ss===it.ss)){ delete it.ss; if(it.tec==='ss') delete it.tec; } });
+      applyCoach(items, {mood:ck().mood, mins:+r.mins||ck().mins||60, keepSets:true});
       if(items.length){
         const together = typeof r.together==='boolean' ? r.together : (ck().with ?? !!S.together);
         S.gen={name:String(r.name||'Entreno de hoy').slice(0,60), mins:+r.mins||ck().mins||60, together, note:String(r.note||'').slice(0,400), items, text:full, seed:0, by:'claude'};
@@ -708,7 +798,7 @@ function openGen(){
   ${g.text?`<div class="small mut">«${esc(g.text)}»</div>`:''}
   <div class="sugg tip" style="margin:0">${esc(g.note)}</div>
   ${S.partner?`<div class="card row" style="padding:10px 14px"><div class="grow"><b>Con ${esc(nameOf(S.partner))}</b><div class="mut small">${g.together?'Se guarda a los dos':'Solo para ti'}</div></div><button class="switch" role="switch" aria-checked="${!!g.together}" aria-label="Vamos juntos" data-act="gentog"></button></div>`:''}
-  <div class="card list" style="padding:2px 12px">${g.items.map((it,i)=>{ const e=S.exById[it.x]; return `<div class="li"><img src="${img(it.x)}" alt="" style="width:56px;height:56px;border-radius:12px;object-fit:cover;flex:none"><div class="grow small"><b style="font-size:15px">${esc(e?.es||it.x)}</b><div class="mut">${it.n} × ${it.lo}–${it.hi}${it.kg!==''&&it.kg!==undefined?` · <b style="color:var(--ink)">${it.kg===0?'peso corporal':esc(it.kg)+' kg'}</b>`:''}</div></div><button class="btn sec sm" data-act="genswap" data-i="${i}" aria-label="Cambiar ${esc(e?.es||'')}">${ic('swap',16)}</button><button class="btn sec sm" data-act="gendel" data-i="${i}" aria-label="Quitar ${esc(e?.es||'')}">${ic('x',16)}</button></div>`; }).join('')}</div>
+  <div class="card list" style="padding:2px 12px">${g.items.map((it,i)=>{ const e=S.exById[it.x]; return `<div class="li"><img src="${img(it.x)}" alt="" style="width:56px;height:56px;border-radius:12px;object-fit:cover;flex:none"><div class="grow small"><b style="font-size:15px">${esc(e?.es||it.x)}</b><div class="mut">${it.n} × ${it.lo}–${it.hi}${it.kg!==''&&it.kg!==undefined?` · <b style="color:var(--ink)">${it.kg===0?'peso corporal':esc(it.kg)+' kg'}</b>`:''}</div>${it.goal?`<div class="goal">🎯 ${esc(it.goal)}</div>`:''}${it.tec?`<div class="tecb">${TEC[it.tec].i} ${TEC[it.tec].n}</div>`:''}${it.why?`<div class="mut" style="font-size:12.5px;margin-top:2px">${esc(it.why)}</div>`:''}</div><button class="btn sec sm" data-act="genswap" data-i="${i}" aria-label="Cambiar ${esc(e?.es||'')}">${ic('swap',16)}</button><button class="btn sec sm" data-act="gendel" data-i="${i}" aria-label="Quitar ${esc(e?.es||'')}">${ic('x',16)}</button></div>`; }).join('')}</div>
   <button class="btn" data-act="genstart" style="width:100%">Empezar ya</button>
   <div class="row" style="gap:8px"><button class="btn sec grow" data-act="gensave">Guardar para luego</button><button class="btn sec grow" data-act="genagain">Otra propuesta</button></div></div>`);
 }
@@ -747,7 +837,7 @@ function viewHome(){
   let h=`<div class="stack">
   <div><div class="mut small">${esc(new Date().toLocaleDateString('es-ES',{weekday:'long',day:'numeric',month:'long'}))}</div><h2 style="font-size:28px;margin-top:2px">${greet}</h2></div>
   <div class="week">${DAYS.map((d,i)=>`<div class="${i===today?'today':''}">${d}<div class="dot ${doneDays.has(i)?'done':''}"></div></div>`).join('')}</div>`;
-  if(S.me && !S.cur) h+=(todayPlan()?'':prepCard())+levelCard(career(mine), true)+weekChallenge();
+  if(S.me && !S.cur) h+=(todayPlan()?'':prepCard())+coachCard()+levelCard(career(mine), true)+weekChallenge();
   if(S.cur){
     const n=(S.cur.items||[]).reduce((a,it)=>a+(it.sets||[]).filter(s=>s.ok).length,0);
     h+=`<div class="card" style="border-color:var(--or)"><div class="small" style="color:var(--or2);font-weight:700;letter-spacing:.06em">ENTRENO EN MARCHA</div><h3 style="font-size:20px;margin:4px 0">${esc(S.cur.title||'Entreno')}</h3><div class="mut small">${n} series hechas${S.cur.group?' · juntos con '+esc(nameOf(S.cur.partner)):''}</div><div style="margin-top:12px"><button class="btn" data-act="openlive" style="width:100%">Seguir entreno</button></div></div>`;
@@ -855,7 +945,7 @@ function closeSheet(){ $('#layer').innerHTML=''; }
 /* ---------- live workout ---------- */
 function newWorkout(title, items, routine){
   audioInit();
-  const w={id:'w'+uid(), uid:S.me, title, start:Date.now(), end:null, group:null, partner:null, routine:routine||null, items:items.map(it=>{ const m=mkItem(it.x, it.n, it.kg, it.force); if(it.tip) m.tip=String(it.tip).slice(0,200); return m; })};
+  const w={id:'w'+uid(), uid:S.me, title, start:Date.now(), end:null, group:null, partner:null, routine:routine||null, items:items.map(it=>{ const m=mkItem(it.x, it.n, it.kg, it.force); if(it.tip) m.tip=String(it.tip).slice(0,200); if(it.tec&&TEC[it.tec]) m.tec=it.tec; if(it.why) m.why=String(it.why).slice(0,200); if(it.ss) m.ss=it.ss; return m; })};
   if(S.together && S.partner){
     w.group='g'+uid(); w.partner=S.partner;
     const p={uid:S.partner, title, start:w.start, end:null, group:w.group, partner:S.me, routine:null, items:JSON.parse(JSON.stringify(w.items)).map(it=>({...it, sets:it.sets.map(s=>({...s, ok:false}))}))};
@@ -879,7 +969,7 @@ function viewLive(){
   const ssName={}; let ssN=0; (c.items||[]).forEach(it=>{ if(it.ss && !ssName[it.ss]) ssName[it.ss]=String.fromCharCode(65+(ssN++)); });
   (c.items||[]).forEach((it,i)=>{ const e=S.exById[it.x]; if(!e) return; const sg=suggest(it.x); const note=S.notes[it.x]; const inSS=!!it.ss; const nextSame=c.items[i+1]?.ss && c.items[i+1].ss===it.ss;
     let n=0;
-    h+=`<div class="ex ${i===firstOpen?'cur':''} ${inSS?'ss':''}" ${inSS?`style="--ssc:${['#5AA9FF','#F5C451','#B48CFF','#4ED6A0'][(ssName[it.ss].charCodeAt(0)-65)%4]}"`:''}>${inSS?`<div class="sslabel">Superserie ${ssName[it.ss]}</div>`:''}<div class="exh"><button data-act="ficha" data-id="${it.x}" style="flex:none" aria-label="Ver ficha de ${esc(e.es)}"><img src="${img(it.x)}" alt=""></button><div class="grow"><b>${esc(e.es)}</b><div class="mut small">${esc(e.en||'')}</div><div class="sugg">${esc(sg.note)}</div>${it.tip?`<div class="sugg tip">${/^Nuevo para ti/.test(it.tip)?"":"Claude: "}${esc(it.tip)}</div>`:''}${note?`<div class="sugg note">${ic('plan',13)} ${esc(note)}</div>`:''}</div></div>
+    h+=`<div class="ex ${i===firstOpen?'cur':''} ${inSS?'ss':''}" ${inSS?`style="--ssc:${['#5AA9FF','#F5C451','#B48CFF','#4ED6A0'][(ssName[it.ss].charCodeAt(0)-65)%4]}"`:''}>${inSS?`<div class="sslabel">Superserie ${ssName[it.ss]}</div>`:''}<div class="exh"><button data-act="ficha" data-id="${it.x}" style="flex:none" aria-label="Ver ficha de ${esc(e.es)}"><img src="${img(it.x)}" alt=""></button><div class="grow"><b>${esc(e.es)}</b><div class="mut small">${esc(e.en||'')}</div><div class="sugg">${esc(sg.note)}</div>${it.tec&&it.tec!=='ss'&&TEC[it.tec]?`<div class="sugg tecbox"><b>${TEC[it.tec].i} ${TEC[it.tec].n}:</b> ${esc(TEC[it.tec].d)}${it.why?` <span class="mut">${esc(it.why)}</span>`:''}</div>`:''}${it.tip?`<div class="sugg tip">${/^Nuevo para ti/.test(it.tip)?"":"Claude: "}${esc(it.tip)}</div>`:''}${note?`<div class="sugg note">${ic('plan',13)} ${esc(note)}</div>`:''}</div></div>
     <div class="sets"><span class="h">Serie</span><span class="h">kg${e.assist?' ayuda':''}</span><span class="h">Reps (${sg.lo}–${sg.hi})</span><span class="h">Hecha</span>
     ${(it.sets||[]).map((s,j)=>{ if(!s.w) n++; const lab=s.w?'C':n; return `<button class="n ${s.w?'warm':''}" data-act="warm" data-i="${i}" data-j="${j}" aria-label="${s.w?'Serie de calentamiento: toca para hacerla normal':'Serie '+n+': toca para marcarla como calentamiento'}">${lab}</button><input type="number" inputmode="decimal" step="0.5" min="0" aria-label="Kilos serie ${j+1}" data-in="kg" data-i="${i}" data-j="${j}" value="${esc(s.kg)}" ${s.ok?'class="done"':''}><input type="number" inputmode="numeric" min="0" aria-label="Repeticiones serie ${j+1}" placeholder="${sg.lo}–${sg.hi}" data-in="r" data-i="${i}" data-j="${j}" value="${esc(s.r)}" ${s.ok?'class="done"':''}><button class="ok ${s.ok?'on':''}" data-act="ok" data-i="${i}" data-j="${j}" aria-label="Serie ${j+1} hecha" aria-pressed="${!!s.ok}">${ic('check',22,s.ok?'#0E0F12':'#C3C6CD')}</button>`; }).join('')}</div>
     <div class="row wrap" style="margin-top:10px;gap:6px"><button class="btn sec sm" data-act="addset" data-i="${i}">${ic('plus',16)} Serie</button><button class="btn sec sm" data-act="swap" data-i="${i}">${ic('swap',16)} Cambiar</button>${i<c.items.length-1?`<button class="btn sec sm ${nextSame?'on':''}" data-act="ss" data-i="${i}" aria-pressed="${!!nextSame}">${nextSame?'Quitar superserie':'Superserie con el siguiente'}</button>`:''}<button class="btn sec sm" data-act="note" data-id="${it.x}" aria-label="Nota del ejercicio">Nota</button><button class="btn sec sm" data-act="delex" data-i="${i}" aria-label="Quitar ejercicio">${ic('trash',16)}</button>${i>0?`<button class="btn sec sm" data-act="up" data-i="${i}" aria-label="Subir">↑</button>`:''}</div></div>`; });
