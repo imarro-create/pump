@@ -159,6 +159,46 @@ function coachInsights(){
   if(gains.length){ const [x,t]=gains[0]; out.push({k:'gain', i:'🔥', t:`<b>${esc(S.exById[x].es)}</b>: +${t.gain} % de fuerza en 2 meses. ¡Se nota!`}); }
   return out;
 }
+
+function weekInfo(){
+  const mine=S.workouts.filter(w=>w.uid===S.me&&w.end).sort((a,b)=>b.start-a.start);
+  const w0=startOfWeek(Date.now()); const week=mine.filter(w=>w.start>=w0);
+  const gs={}; for(const w of week) for(const it of (w.items||[])){ const g=S.exById[it.x]?.g; if(g) gs[g]=(gs[g]||0)+(it.sets||[]).filter(z=>z.ok&&!z.w).length; }
+  const last=mine[0]||null; const t0=new Date(); t0.setHours(0,0,0,0);
+  const daysLast= last? Math.floor((t0.getTime()-new Date(last.start).setHours(0,0,0,0))/864e5) : null;
+  const y=t0.getTime()-864e5; const row2 = mine.some(w=>w.start>=y&&w.start<t0.getTime()) && mine.some(w=>w.start>=y-864e5&&w.start<y);
+  const since=Object.fromEntries(Object.keys(G_TARGET).map(g=>[g, Math.round(lastDaysOf(g))]));
+  const mins5=mine.slice(0,5).map(w=>Math.round(((w.end||w.start)-w.start)/60000)).filter(m=>m>=15&&m<=150);
+  const avgMins = mins5.length? Math.min(90,Math.max(30, Math.round(mins5.reduce((a,b)=>a+b,0)/mins5.length/15)*15)) : 60;
+  return {week, gs, last, daysLast, row2, since, avgMins};
+}
+function weekText(){
+  const wi=weekInfo(); const now=new Date();
+  const dd=d=>new Date(d).toLocaleDateString('es-ES',{weekday:'long',day:'numeric',month:'long'});
+  const L=[`HOY: ${now.toLocaleDateString('es-ES',{weekday:'long',day:'numeric',month:'long',year:'numeric'})}, ${now.toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})}.`];
+  L.push(wi.last? `Último entreno: ${dd(wi.last.start)} (hace ${wi.daysLast} días), «${wi.last.title||'Entreno'}».` : 'Aún no ha entrenado con Pump.');
+  L.push(`Esta semana (desde el lunes): ${wi.week.length? wi.week.map(w=>`${dd(w.start)}: ${w.title||'Entreno'}`).join('; ') : 'ningún entreno todavía'}. Objetivo: 3 entrenos.`);
+  L.push(`Series hechas esta semana por músculo: ${Object.keys(G_TARGET).map(g=>`${GNAME[g]} ${wi.gs[g]||0}/${G_TARGET[g]}`).join(', ')}.`);
+  const pend=Object.keys(G_TARGET).filter(g=>!(wi.gs[g])&&g!=='abdomen'&&g!=='trapecio').map(g=>GNAME[g]);
+  L.push(`Sin tocar esta semana: ${pend.join(', ')||'nada, todo trabajado'}.`);
+  L.push(`Días desde la última vez por músculo: ${Object.entries(wi.since).map(([g,d])=>`${GNAME[g]} ${d>=99?'nunca':d}`).join(', ')}.`);
+  if(wi.row2) L.push('Ha entrenado los dos últimos días seguidos.');
+  return L.join('\n');
+}
+function todaySuggest(){
+  const wi=weekInfo(); const why=[]; const ins=coachInsights();
+  const [label, groups]=autoFocus();
+  let mins=wi.avgMins; let soft=false;
+  const back=ins.find(z=>z.k==='back');
+  if(back){ soft=true; mins=Math.min(mins,45); why.push(`Vuelves tras ${Math.floor(wi.daysLast/7)} semanas: algo más corto y recuperando pesos.`); }
+  else if(wi.row2){ soft=true; why.push('Llevas dos días seguidos: hoy más suave (o descansa, también cuenta).'); }
+  const gd=groups.slice(0,3).map(g=>[g, Math.round(lastDaysOf(g))]).sort((a,b)=>b[1]-a[1]);
+  if(!back){ const [g,d]=gd[0]; why.push(d>=99? `Nunca has hecho ${(GNAME[g]||g).toLowerCase()} aquí.` : `Hace ${d} ${d===1?'día':'días'} que no tocas ${(GNAME[g]||g).toLowerCase()}${gd[1]?` ni ${(GNAME[gd[1][0]]||'').toLowerCase()}`:''}.`); }
+  why.push(wi.week.length? `Esta semana llevas ${wi.week.length} de 3 entrenos.` : 'Es tu primer entreno de la semana.');
+  const up=ins.find(z=>z.k==='up'); if(up && !back) why.push('Y toca subir peso en algún ejercicio 📈');
+  const text=`${label.toLowerCase()}, ${mins} min${soft?', suave':''}`;
+  return {label, mins, soft, why, text};
+}
 function coachCard(){
   const ins=coachInsights().slice(0,3); if(!ins.length) return '';
   return `<div class="card stack coachsay"><div class="small" style="color:var(--or2);font-weight:800;letter-spacing:.08em">TU ENTRENADOR DICE</div>${ins.map(z=>`<div class="row" style="gap:10px;align-items:flex-start"><span style="font-size:22px;line-height:1.2">${z.i}</span><div class="grow small" style="font-size:14.5px">${z.t}</div></div>`).join('')}</div>`;
@@ -668,11 +708,12 @@ function drawWiz(){
   const top=`<div class="wtop">${i>=0?`<button class="wlink" data-act="wizback" aria-label="Atrás">‹</button>`:'<span></span>'}${dots}<button class="wlink" data-act="wizskip">Ahora no</button></div>`;
   let body='';
   if(w.step==='hi'){
-    body=`<div class="wcenter"><div class="wbell">🏋️</div><div class="wkick">${new Date().toLocaleDateString('es-ES',{weekday:'long'}).toUpperCase()}</div>
+    body=`<div class="wcenter"><div class="wbell" style="font-size:60px">🏋️</div><div class="wkick">${new Date().toLocaleDateString('es-ES',{weekday:'long'}).toUpperCase()}</div>
       <h1 class="wh">${name?`¡Hola, ${name}!<br>`:''}¿Preparamos el entreno?</h1>
-      <p class="mut">Cuatro toques y ${SAMPLE?'Claude te lo monta':'te lo monto'} a tu medida.</p>
-      <button class="btn wgo" data-act="wizgo">¡Vamos! 💪</button>
-      <button class="wlink" data-act="wizskip" style="margin-top:6px">Hoy no, gracias</button></div>`;
+      ${(()=>{ const sg=todaySuggest(); w.sug=sg; return `<div class="wsug"><div class="wkick" style="color:var(--bl)">YO TE SUGIERO</div><b>${esc(sg.label)} · ${sg.mins} min${sg.soft?' · suave':''}</b><ul>${sg.why.map(x=>`<li>${x}</li>`).join('')}</ul></div>`; })()}
+      <button class="btn wgo" data-act="wizsug">¡Dale, prepáralo! 💪</button>
+      <button class="btn sec" data-act="wizgo" style="width:100%">Prefiero elegir yo</button>
+      <button class="wlink" data-act="wizskip" style="margin-top:2px">Hoy no, gracias</button></div>`;
   } else if(w.step==='mood'){
     body=`<div class="wq"><div class="wkick">1 · ÁNIMO</div><h2 class="wh">¿Cómo vienes hoy?</h2>
       ${big('wmood','ganas','🔥','Con ganas','A tope: series fuertes en los básicos',c.mood==='ganas')}
@@ -709,7 +750,7 @@ function drawWiz(){
 }
 function prepCard(again){
   if(again) return `<button class="card prep sm" data-act="wizopen"><span class="we">✨</span><span class="grow"><b>Preparar otro entreno</b><small>Dime cómo vienes y qué te apetece</small></span><span class="arrow">›</span></button>`;
-  return `<button class="card prep" data-act="wizopen"><span class="we">🏋️</span><span class="grow"><small class="kick">TU ENTRENADOR${SAMPLE?' · CON CLAUDE':''}</small><b>¿Preparamos el entreno?</b><small>Cuatro toques: ánimo, tiempo, ${esc(nameOf(S.partner)||'Diego')} y lo que te apetece</small></span><span class="arrow">›</span></button>`;
+  return `<button class="card prep" data-act="wizopen"><span class="we">🏋️</span><span class="grow"><small class="kick">TU ENTRENADOR${SAMPLE?' · CON CLAUDE':''}</small><b>¿Preparamos el entreno?</b><small>${(()=>{ const sg=todaySuggest(); return `Te sugiero <b>${esc(sg.label)} · ${sg.mins} min</b>. ${sg.why[0]}`; })()}</small></span><span class="arrow">›</span></button>`;
 }
 function askFullText(){
   const c=ck(); const parts=[];
@@ -740,6 +781,9 @@ Reglas:
 - Repeticiones: 8-12 en general; 12-15 en abdomen, elevaciones laterales/frontales, face pull, pájaros, encogimientos y patada de tríceps.
 - No repitas dos ejercicios casi iguales.
 - Usa SOLO ids del catálogo.
+
+CONTEXTO DE HOY (tenlo en cuenta: fecha, lo hecho y lo que falta):
+${weekText()}
 
 TU TRABAJO ES QUE MEJORE, no repetir lo de siempre. Usa el análisis:
 - Si un ejercicio lleva 3+ sesiones sin mejorar, cambia el estímulo: técnica (tec) o una variante parecida.
@@ -1187,7 +1231,8 @@ document.addEventListener('click', async ev=>{
   if(a==='ficha'){ openFicha(id); return; }
   if(a==='fav'){ ev.stopPropagation(); const f=new Set(S.favs); f.has(id)?f.delete(id):f.add(id); S.favs=[...f]; render(); if(pick) drawPicker(); else if($('#layer .sheet')) openFicha(id); try{ await db.doc('favs/'+S.me).set({ids:S.favs}); }catch(e){ toast('No se pudo guardar el favorito'); } return; }
   if(a==='listen'){ listen(); return; }
-  if(a==='wizopen'){ openWiz(false); return; }
+  if(a==='wizopen'){ openWiz(true); return; }
+  if(a==='wizsug'){ const sg=S.wiz.sug||todaySuggest(); S.wiz.sel={}; S.askText=sg.text; genAsk(0); return; }
   if(a==='wizgo'){ S.wiz.dir=1; S.wiz.step='mood'; drawWiz(); return; }
   if(a==='wizskip'){ closeWiz(true); render(); return; }
   if(a==='wiznext'){ wizNext(); return; }
@@ -1232,8 +1277,8 @@ document.addEventListener('click', async ev=>{
   if(a==='plandel'){ S.plan.days[+t.dataset.d].items.splice(i,1); render(); return; }
   if(a==='planfix'){ const it=S.plan.days[+t.dataset.d].items[i]; openPicker({title:'¿Cuál es «'+it.raw+'»?', onPick:async x=>{ it.x=x; S.maps['p:'+norm(it.raw)]=x; render(); try{ await db.doc('maps/'+S.me).set({m:S.maps}); }catch(e){} }}); return; }
   if(a==='saveplan'){ t.disabled=true; for(const r of S.routines.filter(r=>r.plan)){ try{ await db.doc('routines/'+r.id).delete(); }catch(e){} } let o=0; for(const d of S.plan.days){ try{ await db.doc('routines/r'+uid()).set({uid:S.me, plan:true, order:o++, day:d.day, name:d.name, mins:d.mins, items:d.items.filter(it=>S.exById[it.x]).map(it=>({x:it.x, n:it.n, lo:it.lo, hi:it.hi, kg:it.kg}))}); }catch(e){ toast('No se pudo guardar la rutina'); } } S.plan=null; S.planText=''; S.tab='home'; render(); toast('Semana guardada'); return; }
-  if(a==='newroutine'){ openPicker({title:'Elige los ejercicios', multi:true, onDone:async xs=>{ const name=(S.routines.length? 'Rutina '+(S.routines.length+1):'Mi rutina'); try{ await db.doc('routines/r'+uid()).set({uid:S.me, plan:false, order:100+S.routines.length, day:'', name, mins:'', items:xs.map(x=>({x, n:3}))}); toast('Rutina creada'); }catch(e){ toast('No se pudo guardar'); } }}); return; }
   if(a==='logout'){ window.pumpLogout?.(); return; }
+  if(a==='newroutine'){ openPicker({title:'Elige los ejercicios', multi:true, onDone:async xs=>{ const name=(S.routines.length? 'Rutina '+(S.routines.length+1):'Mi rutina'); try{ await db.doc('routines/r'+uid()).set({uid:S.me, plan:false, order:100+S.routines.length, day:'', name, mins:'', items:xs.map(x=>({x, n:3}))}); toast('Rutina creada'); }catch(e){ toast('No se pudo guardar'); } }}); return; }
   if(a==='delr'){ if(t.dataset.sure!=='1'){ t.dataset.sure='1'; t.textContent='¿Borrar?'; return; } try{ await db.doc('routines/'+id).delete(); }catch(e){} return; }
   if(a==='delw'){ if(t.dataset.sure!=='1'){ t.dataset.sure='1'; t.textContent='¿Borrar?'; return; } try{ await db.doc('workouts/'+id).delete(); }catch(e){} return; }
   if(a==='hevygo'){ hevyGo(t); return; }
