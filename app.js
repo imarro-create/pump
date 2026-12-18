@@ -477,16 +477,27 @@ function buildWorkout(text, seed=0){
 }
 let REC=null;
 function canListen(){ return !!(window.SpeechRecognition||window.webkitSpeechRecognition); }
+function micFallback(msg){
+  const ta=$('#asktext'); if(ta){ ta.focus(); ta.setSelectionRange?.(ta.value.length, ta.value.length); }
+  let h=$('#michint'); if(!h && ta){ h=document.createElement('div'); h.id='michint'; h.className='sugg'; h.style.cssText='display:block;margin:0'; ta.insertAdjacentElement('afterend', h); }
+  if(h) h.innerHTML=msg||'🎙️ Aquí dentro no me dejan usar el micro. Toca el <b>micrófono del teclado</b> (abajo, al lado de la barra espaciadora), habla y luego pulsa <b>Montar mi entreno</b>.';
+}
+const inFrame = (()=>{ try{ return window.top!==window.self; }catch(e){ return true; } })();
 function listen(){
-  const SR=window.SpeechRecognition||window.webkitSpeechRecognition; const ta=$('#asktext');
-  if(!SR){ ta?.focus(); toast('Pulsa el micro 🎙️ del teclado y habla'); return; }
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR || inFrame){ micFallback(); return; }            // dentro de Claude o sin soporte: dictado del teclado
   if(REC){ try{ REC.stop(); }catch(e){} return; }
-  const r=new SR(); REC=r; r.lang='es-ES'; r.interimResults=true; r.continuous=false;
-  const base=(ta?.value||'').trim(); S.listening=true; drawAsk();
-  r.onresult=ev=>{ let s=''; for(const res of ev.results) s+=res[0].transcript; const v=(base?base+' ':'')+s; S.askText=v; const el=$('#asktext'); if(el) el.value=v; };
-  r.onerror=ev=>{ if(ev.error==='not-allowed'||ev.error==='service-not-allowed'){ toast('No me deja usar el micro aquí: usa el micro 🎙️ del teclado'); $('#asktext')?.focus(); } };
-  r.onend=()=>{ REC=null; S.listening=false; drawAsk(); if((S.askText||'').trim()) genAsk(); };
-  try{ r.start(); }catch(e){ REC=null; S.listening=false; drawAsk(); $('#asktext')?.focus(); }
+  const ta=$('#asktext'); const base=(ta?.value||'').trim();
+  let r; try{ r=new SR(); }catch(e){ micFallback(); return; }
+  REC=r; r.lang='es-ES'; r.interimResults=true; r.continuous=false;
+  let heard=false, started=false;
+  r.onstart=()=>{ started=true; }; r.onaudiostart=()=>{ started=true; };
+  r.onresult=ev=>{ heard=true; let s=''; for(const res of ev.results) s+=res[0].transcript; const v=(base?base+' ':'')+s; S.askText=v; const el=$('#asktext'); if(el) el.value=v; };
+  r.onerror=()=>{ REC=null; S.listening=false; drawAsk(); micFallback(); };
+  r.onend=()=>{ const was=REC; REC=null; S.listening=false; drawAsk(); if(heard && (S.askText||'').trim()) genAsk(); else if(was) micFallback('No te he oído. Pulsa otra vez el micro naranja o usa el <b>micrófono del teclado</b>.'); };
+  S.listening=true; drawAsk();
+  try{ r.start(); }catch(e){ REC=null; S.listening=false; drawAsk(); micFallback(); return; }
+  setTimeout(()=>{ if(REC===r && !started){ try{ r.abort(); }catch(e){} REC=null; S.listening=false; drawAsk(); micFallback(); } }, 2500);
 }
 const ASK_CHIPS=['Empuje','Tracción','Torso completo','Pecho y tríceps','Espalda y bíceps','Hombro y brazos'];
 function askCard(){
